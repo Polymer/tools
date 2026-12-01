@@ -16,7 +16,9 @@ import * as chai from 'chai';
 import {expect} from 'chai';
 import * as chaiAsPromised from 'chai-as-promised';
 import * as express from 'express';
+import * as nodeHttp from 'http';
 import * as fs from 'mz/fs';
+import * as os from 'os';
 import * as path from 'path';
 import * as pem from 'pem';
 import * as sinon from 'sinon';
@@ -117,6 +119,210 @@ suite('startServer', () => {
                 '&lt;script&gt;alert(&quot;nasty&quot;)&lt;/script&gt;');
           });
     });
+
+    test('denies dotfiles and dot-directories', async () => {
+      const tmpDir = tmp.dirSync({unsafeCleanup: true});
+      try {
+        const projRoot = tmpDir.name;
+        await fs.mkdir(path.join(projRoot, '.git'));
+        await fs.mkdir(path.join(projRoot, 'sub'));
+        await fs.mkdir(path.join(projRoot, 'sub', '.git'));
+        await fs.mkdir(path.join(projRoot, 'bower_components'));
+        await fs.mkdir(path.join(projRoot, 'bower_components', 'dep'));
+        await fs.mkdir(path.join(projRoot, 'bower_components', 'dep', '.git'));
+        await fs.writeFile(path.join(projRoot, 'index.html'), 'INDEX');
+        await fs.writeFile(path.join(projRoot, 'ok.html'), 'OK');
+        await fs.writeFile(path.join(projRoot, '.env'), 'SECRET');
+        await fs.writeFile(path.join(projRoot, '.git', 'config'), 'GIT_SECRET');
+        await fs.writeFile(
+            path.join(projRoot, 'sub', '.git', 'HEAD'), 'HEAD_SECRET');
+        await fs.writeFile(
+            path.join(projRoot, 'bower_components', 'dep', '.git', 'config'),
+            'DEP_SECRET');
+
+        const app = getApp({root: projRoot, packageName: 'test-pkg'});
+        await supertest(app).get('/ok.html').expect(200, 'OK');
+        await supertest(app).get('/.env').expect(403);
+        await supertest(app).get('/.git/config').expect(403);
+        await supertest(app).get('/%2e%67%69%74/config').expect(403);
+        await supertest(app).get('/.git').expect(403);
+        await supertest(app).get('/sub/.git/HEAD').expect(403);
+        await supertest(app)
+            .get('/components/test-pkg/.git/config')
+            .expect(403);
+        await supertest(app).get('/components/test-pkg/.env').expect(403);
+        await supertest(app).get('/components/dep/.git/config').expect(403);
+      } finally {
+        tmpDir.removeCallback();
+      }
+    });
+
+    test('validates Host header against DNS rebinding', async () => {
+      const app = getApp({root, hostname: 'custom.example'});
+      await supertest(app)
+          .get('/test-file.txt')
+          .set('Host', 'localhost:8081')
+          .expect(200, 'PASS\n');
+      await supertest(app)
+          .get('/test-file.txt')
+          .set('Host', 'LOCALHOST')
+          .expect(200, 'PASS\n');
+      await supertest(app)
+          .get('/test-file.txt')
+          .set('Host', '127.0.0.1:8081')
+          .expect(200, 'PASS\n');
+      await supertest(app)
+          .get('/test-file.txt')
+          .set('Host', '[::1]:8081')
+          .expect(200, 'PASS\n');
+      await supertest(app)
+          .get('/test-file.txt')
+          .set('Host', `${os.hostname()}:8081`)
+          .expect(200, 'PASS\n');
+      await supertest(app)
+          .get('/test-file.txt')
+          .set('Host', 'custom.example:8081')
+          .expect(200, 'PASS\n');
+
+      for (const badHost
+               of ['attacker.evil',
+                   'attacker.evil:8081',
+                   'localhost.attacker.evil',
+                   'attacker.localhost',
+                   'localhost@attacker.evil',
+                   'localhost:notaport',
+                   '',
+      ]) {
+        await supertest(app)
+            .get('/test-file.txt')
+            .set('Host', badHost)
+            .expect(403);
+      }
+
+      const ipv6App = getApp({root, hostname: '2001:db8::1'});
+      await supertest(ipv6App)
+          .get('/test-file.txt')
+          .set('Host', '[2001:db8::1]:8081')
+          .expect(200, 'PASS\n');
+      await supertest(ipv6App)
+          .get('/test-file.txt')
+          .set('Host', '[2001:db8::2]:8081')
+          .expect(403);
+    });
+
+    test(
+        'allows local interface IPs when binding to 0.0.0.0 or ::',
+        async () => {
+          const stub = sinon.stub(os, 'networkInterfaces').returns({
+            eth0: [
+              {
+                address: '192.168.1.42',
+                netmask: '255.255.255.0',
+                family: 'IPv4',
+                mac: '00:00:00:00:00:00',
+                internal: false,
+                cidr: '192.168.1.42/24',
+              },
+              {
+                address: '2001:db8::42',
+                netmask: 'ffff:ffff::',
+                family: 'IPv6',
+                mac: '00:00:00:00:00:00',
+                scopeid: 0,
+                internal: false,
+                cidr: '2001:db8::42/32',
+              },
+            ],
+          });
+          try {
+            const localhostApp = getApp({root});
+            await supertest(localhostApp)
+                .get('/test-file.txt')
+                .set('Host', '192.168.1.42:8081')
+                .expect(403);
+
+            const ipv4WildcardApp = getApp({root, hostname: '0.0.0.0'});
+            await supertest(ipv4WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', '0.0.0.0:8081')
+                .expect(200, 'PASS\n');
+            await supertest(ipv4WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', '192.168.1.42:8081')
+                .expect(200, 'PASS\n');
+            await supertest(ipv4WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', '[2001:db8::42]:8081')
+                .expect(403);
+            await supertest(ipv4WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', '192.168.1.99:8081')
+                .expect(403);
+            await supertest(ipv4WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', 'attacker.evil:8081')
+                .expect(403);
+
+            const ipv6WildcardApp = getApp({root, hostname: '::'});
+            await supertest(ipv6WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', '[::]:8081')
+                .expect(200, 'PASS\n');
+            await supertest(ipv6WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', '192.168.1.42:8081')
+                .expect(200, 'PASS\n');
+            await supertest(ipv6WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', '[2001:db8::42]:8081')
+                .expect(200, 'PASS\n');
+            await supertest(ipv6WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', 'attacker.evil:8081')
+                .expect(403);
+          } finally {
+            stub.restore();
+          }
+        });
+
+    test(
+        'rejects untrusted Host header on running server including appMapper routes',
+        async () => {
+          const server = await startServer({root}, async (app) => {
+            const wrapper = express();
+            wrapper.get('/custom', (_req, res) => res.send('CUSTOM'));
+            wrapper.use(app);
+            return wrapper;
+          });
+          try {
+            const port = assertNotString(server.address()).port;
+            const requestWithHost = (reqPath: string, host: string) =>
+                new Promise<number>((resolve, reject) => {
+                  const req = nodeHttp.request(
+                      {
+                        hostname: '127.0.0.1',
+                        port,
+                        path: reqPath,
+                        headers: {Host: host},
+                      },
+                      (res) => {
+                        res.resume();
+                        resolve(res.statusCode);
+                      });
+                  req.on('error', reject);
+                  req.end();
+                });
+            assert.equal(
+                await requestWithHost('/custom', `localhost:${port}`), 200);
+            assert.equal(
+                await requestWithHost('/custom', 'attacker.evil'), 403);
+            assert.equal(
+                await requestWithHost('/test-file.txt', 'attacker.evil:8081'),
+                403);
+          } finally {
+            await new Promise((resolve) => server.close(resolve));
+          }
+        });
   });
 
   suite('component serving', () => {

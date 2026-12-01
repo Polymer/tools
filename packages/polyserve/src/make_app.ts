@@ -57,26 +57,31 @@ export function makeApp(options: AppOptions): PolyserveApplication {
   app.get('*', (req, res) => {
     // Serve local files from . and other components from bower_components
     const url = parseUrl(req.url, true);
-    let splitPath = url.pathname.split('/').slice(1);
+    const splitPath = url.pathname.split('/').slice(1);
     const splitPackagePath = packageName.split('/');
 
+    let sendRoot: string;
+    let filePath: string;
     if (arrayStartsWith(splitPath, splitPackagePath)) {
-      if (root) {
-        splitPath = [root].concat(splitPath.slice(splitPackagePath.length));
-      } else {
-        splitPath = splitPath.slice(splitPackagePath.length);
-      }
+      sendRoot = root;
+      const relParts = splitPath.slice(splitPackagePath.length);
+      filePath = relParts.length > 0 ? '/' + relParts.join('/') : '';
     } else {
-      splitPath = [componentDir].concat(splitPath);
+      sendRoot = componentDir;
+      filePath = '/' + splitPath.join('/');
     }
-    const filePath = splitPath.join('/');
 
     if (headers) {
       for (const header in headers) {
         res.setHeader(header, headers[header]);
       }
     }
-    const _send = send(req, filePath, {etag: false, lastModified: false});
+    const _send = send(req, filePath, {
+      root: sendRoot,
+      dotfiles: 'deny',
+      etag: false,
+      lastModified: false,
+    });
     // Uncomment this to disable 304s from send(). This will make the
     // compileMiddleware used in startServer always compile. Useful for testing
     // and working on the compilation middleware.

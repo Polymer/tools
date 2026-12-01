@@ -15,7 +15,9 @@
 import * as assert from 'assert';
 import * as escapeHtml from 'escape-html';
 import * as express from 'express';
+import * as nodeHttp from 'http';
 import * as fs from 'mz/fs';
+import * as os from 'os';
 import * as path from 'path';
 import {LocalFsPath, urlFromPath} from 'polymer-build/lib/path-transformers';
 import * as send from 'send';
@@ -305,6 +307,7 @@ export async function startControlServer(
     variantInfos: VariantServer[]) {
   options = applyDefaultServerOptions(options);
   const app = express();
+  app.use(makeHostCheckMiddleware(options.hostname));
   app.get('/api/serverInfo', (_req, res) => {
     res.contentType('json');
     res.send(JSON.stringify({
@@ -348,6 +351,7 @@ export function getApp(options: ServerOptions): express.Express {
   const root = options.root || '.';
   const app = express();
 
+  app.use(makeHostCheckMiddleware(options.hostname));
   app.use(compression());
 
   if (options.additionalRoutes) {
@@ -426,16 +430,19 @@ export function getApp(options: ServerOptions): express.Express {
   app.get('/*', (req, res) => {
     pushResources(options, req, res);
     const filePath = req.path;
-    send(
-        req,
-        filePath,
-        {root: root, index: entrypoint, etag: false, lastModified: false})
+    send(req, filePath, {
+      root: root,
+      index: entrypoint,
+      dotfiles: 'deny',
+      etag: false,
+      lastModified: false,
+    })
         .on('error',
             (error: send.SendError) => {
               if (error.status === 404 && !filePathRegex.test(filePath)) {
                 // The static file handling middleware failed to find a file on
                 // disk. Serve the entry point HTML file instead of a 404.
-                send(req, entrypoint, {root: root}).pipe(res);
+                send(req, entrypoint, {root: root, dotfiles: 'deny'}).pipe(res);
               } else {
                 res.status(error.status || 500);
                 res.type('html');
@@ -511,7 +518,102 @@ async function createServer(
     opt.spdy.ssl = false;
   }
 
-  return http.createServer(opt, app);
+  const isAllowedHost = makeHostAllowlist(options.hostname);
+  const handler =
+      (req: nodeHttp.IncomingMessage, res: nodeHttp.ServerResponse) => {
+        if (!isAllowedHost(req.headers.host)) {
+          res.statusCode = 403;
+          res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+          res.end('Forbidden');
+          return;
+        }
+        app(req, res);
+      };
+  return http.createServer(opt, handler);
+}
+
+/**
+ * Extracts the lowercased hostname (without port) from an HTTP Host header,
+ * keeping brackets around IPv6 literals (e.g. `[::1]`). Returns `null` if the
+ * header is missing or malformed.
+ */
+function parseHostHeader(hostHeader: string|string[]|undefined): string|null {
+  if (typeof hostHeader !== 'string') {
+    return null;
+  }
+  const host = hostHeader.trim().toLowerCase();
+  if (!host) {
+    return null;
+  }
+  if (host.startsWith('[')) {
+    const match = /^(\[[0-9a-f:.]+\])(?::\d+)?$/.exec(host);
+    return match ? match[1] : null;
+  }
+  const match = /^([^:/@\s,]+)(?::\d+)?$/.exec(host);
+  return match ? match[1] : null;
+}
+
+function normalizeAllowedHost(hostname: string): string {
+  const lower = hostname.trim().toLowerCase();
+  if (lower.includes(':') && !lower.startsWith('[')) {
+    return `[${lower}]`;
+  }
+  return lower;
+}
+
+/**
+ * Returns a predicate checking whether a Host header matches loopback, the
+ * machine's hostname, or the configured server hostname (mitigating DNS
+ * rebinding attacks). When binding to a wildcard address (`0.0.0.0` or `::`),
+ * local network interface IPs are also allowed so LAN/VM clients can connect
+ * by IP while external domains remain blocked.
+ */
+function makeHostAllowlist(hostname?: string): (hostHeader: string|string[]|
+                                                undefined) => boolean {
+  const allowed = new Set<string>(['localhost', '127.0.0.1', '[::1]']);
+  const machineHostname = os.hostname();
+  if (machineHostname) {
+    allowed.add(normalizeAllowedHost(machineHostname));
+  }
+  if (hostname) {
+    const normalized = normalizeAllowedHost(hostname);
+    allowed.add(normalized);
+    if (normalized === '0.0.0.0' || normalized === '[::]') {
+      const allowIpv6 = normalized === '[::]';
+      const interfaces = os.networkInterfaces();
+      for (const name of Object.keys(interfaces)) {
+        const entries = interfaces[name];
+        if (!entries) {
+          continue;
+        }
+        for (const entry of entries) {
+          if (!entry.address) {
+            continue;
+          }
+          if (allowIpv6 || !entry.address.includes(':')) {
+            allowed.add(normalizeAllowedHost(entry.address));
+          }
+        }
+      }
+    }
+  }
+  return (hostHeader) => {
+    const host = parseHostHeader(hostHeader);
+    return host !== null && allowed.has(host);
+  };
+}
+
+function makeHostCheckMiddleware(hostname?: string): express.RequestHandler {
+  const isAllowedHost = makeHostAllowlist(hostname);
+  return (req, res, next) => {
+    if (isAllowedHost(req.headers.host)) {
+      next();
+      return;
+    }
+    res.status(403);
+    res.type('text/plain');
+    res.end('Forbidden');
+  };
 }
 
 // Sauce Labs compatible ports taken from
