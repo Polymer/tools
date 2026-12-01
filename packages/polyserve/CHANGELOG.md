@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 <!-- ## Unreleased -->
 <!-- Add new, unreleased items here. -->
 
+## [0.27.16] (2026-11-30)
+* Deny requests for dotfiles and dot-directories (`dotfiles: 'deny'`) and pass
+  an explicit `root` to `send()` in `makeApp()` (#3863).
+* Validate the HTTP `Host` header against loopback (`localhost`, `127.0.0.1`,
+  `[::1]`), `os.hostname()`, the configured `hostname`, and local network
+  interface IPs when binding to `0.0.0.0` or `::` to mitigate DNS rebinding
+  (#3863).
+* Update `pem` dependency to `^1.14.8` for OpenSSL 3 compatibility (#3864).
+
 ## [0.27.15] (2019-01-10)
 * Add `--allow-origin` flag which sets the `Access-Control-Allow-Origin` header.
 
