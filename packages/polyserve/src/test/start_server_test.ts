@@ -211,6 +211,81 @@ suite('startServer', () => {
     });
 
     test(
+        'allows local interface IPs when binding to 0.0.0.0 or ::',
+        async () => {
+          const stub = sinon.stub(os, 'networkInterfaces').returns({
+            eth0: [
+              {
+                address: '192.168.1.42',
+                netmask: '255.255.255.0',
+                family: 'IPv4',
+                mac: '00:00:00:00:00:00',
+                internal: false,
+                cidr: '192.168.1.42/24',
+              },
+              {
+                address: '2001:db8::42',
+                netmask: 'ffff:ffff::',
+                family: 'IPv6',
+                mac: '00:00:00:00:00:00',
+                scopeid: 0,
+                internal: false,
+                cidr: '2001:db8::42/32',
+              },
+            ],
+          });
+          try {
+            const localhostApp = getApp({root});
+            await supertest(localhostApp)
+                .get('/test-file.txt')
+                .set('Host', '192.168.1.42:8081')
+                .expect(403);
+
+            const ipv4WildcardApp = getApp({root, hostname: '0.0.0.0'});
+            await supertest(ipv4WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', '0.0.0.0:8081')
+                .expect(200, 'PASS\n');
+            await supertest(ipv4WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', '192.168.1.42:8081')
+                .expect(200, 'PASS\n');
+            await supertest(ipv4WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', '[2001:db8::42]:8081')
+                .expect(403);
+            await supertest(ipv4WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', '192.168.1.99:8081')
+                .expect(403);
+            await supertest(ipv4WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', 'attacker.evil:8081')
+                .expect(403);
+
+            const ipv6WildcardApp = getApp({root, hostname: '::'});
+            await supertest(ipv6WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', '[::]:8081')
+                .expect(200, 'PASS\n');
+            await supertest(ipv6WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', '192.168.1.42:8081')
+                .expect(200, 'PASS\n');
+            await supertest(ipv6WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', '[2001:db8::42]:8081')
+                .expect(200, 'PASS\n');
+            await supertest(ipv6WildcardApp)
+                .get('/test-file.txt')
+                .set('Host', 'attacker.evil:8081')
+                .expect(403);
+          } finally {
+            stub.restore();
+          }
+        });
+
+    test(
         'rejects untrusted Host header on running server including appMapper routes',
         async () => {
           const server = await startServer({root}, async (app) => {

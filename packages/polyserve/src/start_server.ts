@@ -564,7 +564,9 @@ function normalizeAllowedHost(hostname: string): string {
 /**
  * Returns a predicate checking whether a Host header matches loopback, the
  * machine's hostname, or the configured server hostname (mitigating DNS
- * rebinding attacks).
+ * rebinding attacks). When binding to a wildcard address (`0.0.0.0` or `::`),
+ * local network interface IPs are also allowed so LAN/VM clients can connect
+ * by IP while external domains remain blocked.
  */
 function makeHostAllowlist(hostname?: string): (hostHeader: string|string[]|
                                                 undefined) => boolean {
@@ -574,7 +576,26 @@ function makeHostAllowlist(hostname?: string): (hostHeader: string|string[]|
     allowed.add(normalizeAllowedHost(machineHostname));
   }
   if (hostname) {
-    allowed.add(normalizeAllowedHost(hostname));
+    const normalized = normalizeAllowedHost(hostname);
+    allowed.add(normalized);
+    if (normalized === '0.0.0.0' || normalized === '[::]') {
+      const allowIpv6 = normalized === '[::]';
+      const interfaces = os.networkInterfaces();
+      for (const name of Object.keys(interfaces)) {
+        const entries = interfaces[name];
+        if (!entries) {
+          continue;
+        }
+        for (const entry of entries) {
+          if (!entry.address) {
+            continue;
+          }
+          if (allowIpv6 || !entry.address.includes(':')) {
+            allowed.add(normalizeAllowedHost(entry.address));
+          }
+        }
+      }
+    }
   }
   return (hostHeader) => {
     const host = parseHostHeader(hostHeader);
